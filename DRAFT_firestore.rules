@@ -1,0 +1,161 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid.size() > 0
+        && data.uid.size() <= 128
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && (!('displayName' in data) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('photoURL' in data) || data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidValidationReport(report) {
+      return report is map
+        && report.keys().hasAll(['status', 'risk_score', 'summary', 'passed_checks', 'warnings', 'failed_checks', 'anomalies'])
+        && report.keys().hasOnly(['status', 'risk_score', 'summary', 'passed_checks', 'warnings', 'failed_checks', 'anomalies'])
+        && report.status in ['PASS', 'WARNING', 'FAILED']
+        && report.risk_score is number
+        && report.risk_score >= 0
+        && report.risk_score <= 100
+        && report.summary is map
+        && report.passed_checks is list && report.passed_checks.size() <= 50 && (report.passed_checks.size() == 0 || report.passed_checks[0] is map)
+        && report.warnings is list && report.warnings.size() <= 50 && (report.warnings.size() == 0 || report.warnings[0] is map)
+        && report.failed_checks is list && report.failed_checks.size() <= 50 && (report.failed_checks.size() == 0 || report.failed_checks[0] is map)
+        && report.anomalies is list && report.anomalies.size() <= 50 && (report.anomalies.size() == 0 || report.anomalies[0] is map);
+    }
+
+    function isValidInvoice(data, invoiceId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'workspace_mode', 'file_meta',
+          'invoice', 'vendor', 'customer', 'line_items',
+          'financial_summary', 'tax_details', 'extraction_metadata',
+          'validation_report', 'ai_insights', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'workspace_mode', 'file_meta',
+          'invoice', 'vendor', 'customer', 'line_items',
+          'financial_summary', 'tax_details', 'extraction_metadata',
+          'validation_report', 'ai_insights', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == invoiceId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId.size() <= 128
+        && data.workspace_mode == 'live'
+        && data.file_meta is map
+        && data.file_meta.name is string && data.file_meta.name.size() > 0 && data.file_meta.name.size() <= 255
+        && data.file_meta.mime_type is string && data.file_meta.mime_type.size() <= 100
+        && data.file_meta.size is number && data.file_meta.size >= 0 && data.file_meta.size <= 20000000
+        && data.invoice is map
+        && data.vendor is map
+        && data.customer is map
+        && data.line_items is list && data.line_items.size() <= 100 && (data.line_items.size() == 0 || data.line_items[0] is map)
+        && data.financial_summary is map
+        && data.tax_details is map
+        && data.extraction_metadata is map
+        && isValidValidationReport(data.validation_report)
+        && data.ai_insights is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /invoices/{invoiceId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidInvoice(incoming(), invoiceId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && existing().ownerId == request.auth.uid
+          && isValidInvoice(incoming(), invoiceId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().workspace_mode == existing().workspace_mode
+          && incoming().file_meta == existing().file_meta
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'invoice', 'vendor', 'customer', 'line_items',
+            'financial_summary', 'tax_details', 'extraction_metadata',
+            'validation_report', 'ai_insights', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
